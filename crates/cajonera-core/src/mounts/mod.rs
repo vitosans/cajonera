@@ -83,27 +83,48 @@ pub fn is_local_filesystem(path: &Path) -> bool {
 /// and publish the result as an event.
 pub fn snapshot() -> Vec<Volume> {
     let disks = disk_spaces();
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut volumes = {
-        #[cfg(target_os = "linux")]
-        {
-            let mounts = read_mountinfo();
-            if mounts.is_empty() {
-                // mountinfo unreadable (container, permission): do not hide every
-                // drive, fall back to what sysinfo reported.
-                volumes_from_disks(&disks)
-            } else {
-                let records = mountinfo::user_facing_mounts(&mounts);
-                volumes_from_mounts(&records, &disks, label_for, uuid_for)
+    #[cfg(target_os = "macos")]
+    return mac_volumes(&disks);
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut volumes = {
+            #[cfg(target_os = "linux")]
+            {
+                let mounts = read_mountinfo();
+                if mounts.is_empty() {
+                    // mountinfo unreadable (container, permission): do not hide every
+                    // drive, fall back to what sysinfo reported.
+                    volumes_from_disks(&disks)
+                } else {
+                    let records = mountinfo::user_facing_mounts(&mounts);
+                    volumes_from_mounts(&records, &disks, label_for, uuid_for)
+                }
             }
+            #[cfg(not(target_os = "linux"))]
+            {
+                volumes_from_disks(&disks)
+            }
+        };
+        #[cfg(target_os = "linux")]
+        fill_missing_capacity(&mut volumes);
+        volumes
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn mac_volumes(disks: &[DiskSpace]) -> Vec<Volume> {
+    // APFS exposes auxiliary mounts for Data, VM and Preboot. Show the startup
+    // volume once and the user-visible volumes mounted directly below /Volumes.
+    let mut volumes = volumes_from_disks(disks);
+    volumes.retain(|v| {
+        v.mount_point == Path::new("/") || v.mount_point.parent() == Some(Path::new("/Volumes"))
+    });
+    for volume in &mut volumes {
+        if let Some(name) = volume.mount_point.file_name() {
+            volume.label = name.to_string_lossy().into_owned();
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            volumes_from_disks(&disks)
-        }
-    };
-    #[cfg(target_os = "linux")]
-    fill_missing_capacity(&mut volumes);
+    }
     volumes
 }
 
@@ -384,6 +405,25 @@ mod tests {
         let volumes = volumes_from_mounts(&refs, &[], |_| None, |_| None);
         assert_eq!(volumes[0].label, "sdc1");
         assert_eq!(volumes[1].label, "plain");
+    }
+
+    #[test]
+    fn mac_sidebar_excludes_auxiliary_mounts() {
+        let disks = [
+            "/",
+            "/System/Volumes/Data",
+            "/Volumes/My Drive",
+            "/Volumes/My Drive/nested",
+        ]
+        .map(|path| DiskSpace {
+            mount_point: path.into(),
+            ..Default::default()
+        });
+        let volumes = mac_volumes(&disks);
+        assert_eq!(volumes.len(), 2);
+        assert_eq!(volumes[0].mount_point, Path::new("/"));
+        assert_eq!(volumes[1].label, "My Drive");
+        assert_eq!(volumes[1].id, "/Volumes/My Drive");
     }
 
     #[test]
