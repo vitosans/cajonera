@@ -2994,7 +2994,9 @@ name = "rune-updater"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "rustix",
  "semver",
+ "tempfile",
  "ureq",
 ]
 
